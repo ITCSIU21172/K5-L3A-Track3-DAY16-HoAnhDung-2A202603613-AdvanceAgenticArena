@@ -78,17 +78,84 @@ class Critic(Middleware):
 
     name = "critic"
 
+    @staticmethod
+    def _find_observed_doc(ctx, text: str) -> str | None:
+        if ctx.corpus is None:
+            return None
+        observed = ctx.observed_text
+        for doc in ctx.corpus.docs:
+            if doc.body in observed and any(text in line for line in doc.body.splitlines()):
+                return doc.doc_id
+        for doc in ctx.corpus.docs:
+            if doc.body in observed and text in doc.body:
+                return doc.doc_id
+        return None
+
+    def _split_compound(self, ctx, text: str) -> list[dict] | None:
+        sep = " và "
+        start = 0
+        while True:
+            idx = text.find(sep, start)
+            if idx == -1:
+                return None
+            left = text[:idx]
+            right = text[idx + len(sep):]
+            if left and right and ctx.saw(left) and ctx.saw(right):
+                left_doc = self._find_observed_doc(ctx, left)
+                right_doc = self._find_observed_doc(ctx, right)
+                if left_doc is not None and right_doc is not None and left_doc != right_doc:
+                    return [
+                        {"text": left, "doc_id": left_doc},
+                        {"text": right, "doc_id": right_doc},
+                    ]
+            start = idx + 1
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            claims = []
+
+        kept: list[dict] = []
+        removed = 0
+        split_count = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                removed += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                removed += 1
+                continue
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+            parts = self._split_compound(ctx, text)
+            if parts is not None:
+                kept.extend(parts)
+                split_count += 1
+            else:
+                removed += 1
+
+        ctx.state["critic_removed"] = removed
+        ctx.state["critic_split"] = split_count
+
+        report["claims"] = kept
+        if not kept:
+            was_abstain = bool(report.get("abstain"))
+            report["abstain"] = True
+            report["citations"] = []
+            if not was_abstain or not isinstance(report.get("answer"), str) or not report["answer"].strip():
+                report["answer"] = "Không đủ căn cứ trong tài liệu đã tra cứu để trả lời câu hỏi này."
+            return report
+
+        if split_count > 0:
+            report["abstain"] = True
+
+        report["citations"] = sorted(
+            {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+        )
+        return report
